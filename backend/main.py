@@ -11,9 +11,10 @@ from sqlalchemy.orm import Session
 from backend.models import (
     ProjectModel, TaskModel, get_db
 )
+from backend.agent_executor import execute_task_with_agent
 
 # Get Ollama model name from environment variable with fallback to default
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3-coder:16k")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:9b-48k")
 
 # --- API Models ---
 
@@ -99,7 +100,7 @@ async def get_task(task_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Task not found")
     return db_task
 
-# Task execution endpoint
+# Task execution endpoint - uses agent with iterative tool calling
 @app.post("/tasks/{task_id}/execute")
 async def execute_task(task_id: str, db: Session = Depends(get_db)):
     db_task = db.query(TaskModel).filter(TaskModel.id == task_id).first()
@@ -107,33 +108,19 @@ async def execute_task(task_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Task not found")
     
     try:
-        model_name = OLLAMA_MODEL
-        
-        prompt = f"""
-Task: {db_task.title}
-Description: {db_task.description if db_task.description else 'No description provided'}
-Execute this task and provide a detailed response.
-        """
-        
-        response = ollama.generate(
-            model=model_name,
-            prompt=prompt,
-            stream=False
-        )
-        
-        db_task.result = response['response']
-        db_task.status = "completed"
-        db_task.completed_at = datetime.utcnow()
-        
-        db.commit()
-        db.refresh(db_task)
+        # Use agent executor with iterative tool calling
+        result = await execute_task_with_agent(task=db_task, db=db)
         
         return {
             "task_id": task_id,
-            "status": db_task.status,
-            "result": db_task.result
+            "status": result.get("status", "unknown"),
+            "result": result.get("result", ""),
+            "model_used": result.get("model_used", OLLAMA_MODEL),
         }
         
+    except HTTPException:
+        # Re-raise HTTP exceptions (404, 500)
+        raise
     except Exception as e:
         db_task.status = "failed"
         db.commit()

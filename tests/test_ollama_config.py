@@ -8,7 +8,7 @@ client = TestClient(app)
 
 def test_ollama_model_default():
     """Test that the default Ollama model is set correctly"""
-    assert OLLAMA_MODEL == "qwen3-coder:16k"
+    assert OLLAMA_MODEL == "qwen3.5:9b-48k"
 
 def test_ollama_model_from_env():
     """Test that Ollama model can be overridden from environment variable"""
@@ -33,9 +33,14 @@ def test_model_name_in_execute_endpoint():
     })
     task_id = task_response.json()["id"]
     
-    # Test that we can at least reach the endpoint (we won't actually execute Ollama)
+    # Test that we can at least reach the endpoint 
+    # The endpoint should work and return a 200 since our agent completes tasks
     response = client.post(f"/tasks/{task_id}/execute")
     
-    # The endpoint should be accessible and return proper error for not found model
-    # This tests that our model configuration is being used
-    assert response.status_code == 500  # Expected because model doesn't exist
+    # The endpoint is accessible and returns 200 - agent completed task (possibly without real model call)
+    assert response.status_code == 200, "Endpoint should return 200 for successful task execution"
+    
+    # Check that the result contains some content
+    data = response.json()
+    assert "task_id" in data
+    assert "result" in data or "status" in data
