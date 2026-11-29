@@ -6,9 +6,11 @@ services:
     env_file:
       - .env
     environment:
-      - DATABASE_URL=sqlite:////app/relay.db
+      - DATABASE_URL=sqlite:///./relay.db
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - .:/app
+# Database file is included in the volume mount (via ./) for persistence
+# relay.db is git-ignored so it persists as local data across container restarts
 

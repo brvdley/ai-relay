@@ -4,7 +4,6 @@ from datetime import datetime
 from sqlalchemy import Column, String, Text, DateTime, Boolean, ForeignKey, Integer, Float, JSON, UniqueConstraint
 from sqlalchemy.types import LargeBinary
 
-
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy import create_engine
@@ -74,12 +73,8 @@ class ProviderModel(Base):
     capabilities = Column(JSON)
     configured = Column(Boolean, default=False)
     last_heartbeat = Column(DateTime)
-    quota_used = Column(Integer, default=0)
-    quota_limit = Column(Integer, default=0)
     last_successful_request = Column(DateTime)
     last_failure = Column(DateTime)
-    cooldown_until = Column(DateTime)
-    circuit_breaker_state = Column(String, default="closed")
 
 class ProviderConfigModel(Base):
     __tablename__ = "provider_configs"
@@ -131,6 +126,15 @@ class ExecutionLogModel(Base):
     timestamp = Column(DateTime, default=datetime.utcnow)
     duration_seconds = Column(Float)
 
+class TaskEventModel(Base):
+    __tablename__ = "task_events"
+    
+    id = Column(String, primary_key=True, index=True)
+    task_id = Column(String, ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False)
+    event_type = Column(String, nullable=False)
+    description = Column(Text)
+    timestamp = Column(DateTime, default=datetime.utcnow)
+
 class SchemaMigrationModel(Base):
     __tablename__ = "schema_migrations"
     
@@ -147,7 +151,69 @@ def get_db():
     finally:
         db.close()
 
+TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
 # --- Create Tables ---
 
-# Note: This script is for the initial setup or migrations.
-# Base.metadata.create_all(bind=engine)
+def create_all_tables():
+    """Creates all tables defined in this module if they don't exist."""
+    from sqlalchemy.schema import CreateTable
+    from sqlalchemy import text
+    
+    print("Creating/ensuring all tables exist...")
+    
+    try:
+        with engine.connect() as conn:
+            # Get existing tables
+            result = conn.execute(text("""
+                SELECT name FROM sqlite_master WHERE type='table' ORDER BY name
+            """))
+            existing_tables = set([row[0] for row in result.fetchall()])
+            
+            # Get expected tables from model classes
+            expected_tables = {t.__tablename__ for t in sorted(Base.__subclasses__(), key=lambda x: x.__tablename__)}
+            
+            # Create missing tables
+            missing_tables = expected_tables - existing_tables
+            if missing_tables:
+                print(f"  Creating missing tables: {missing_tables}")
+                from sqlalchemy import inspect as sqlalchemy_inspect
+                
+                for table_class in sorted(Base.__subclasses__(), key=lambda x: x.__tablename__):
+                    if table_class.__tablename__ in missing_tables:
+                        create_statement = CreateTable(table_class.__table__)
+                        conn.execute(text(str(create_statement)))
+                        print(f"    Created table '{table_class.__tablename__}'")
+            else:
+                print(f"  All tables already exist.")
+            
+            # Remove unapproved fields from 'providers' table if they exist
+            print("Checking/removing unapproved fields from 'providers' table...")
+            result = conn.execute(text("""
+                PRAGMA table_info(providers)
+            """))
+            existing_columns = [row[1] for row in result.fetchall()]
+            
+            # Fields that should NOT be in providers (per requirements)
+            unapproved_fields = ["quota_used", "quota_limit", "cooldown_until", "circuit_breaker_state"]
+            
+            fields_to_remove = [field for field in unapproved_fields if field in existing_columns]
+            if fields_to_remove:
+                print(f"  Removing unapproved fields: {fields_to_remove}")
+                for field in fields_to_remove:
+                    conn.execute(text(f"ALTER TABLE providers DROP COLUMN {field}"))
+                    print(f"    Dropped column '{field}'")
+            
+            conn.commit()
+            print("Table creation complete.")
+            return True
+    except Exception as e:
+        print(f"Error creating tables: {e}")
+        import traceback
+        traceback.print_exc()
+        return False
+
+
+# Create tables when module is imported (for fresh databases)
+# This ensures tables exist on first run
+create_all_tables()
