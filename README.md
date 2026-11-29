@@ -50,6 +50,8 @@ To run the backend and Ollama together in a managed environment, use Docker Comp
    ```
 3. The API will be available at `http://localhost:8000`
 
+**Note on Ollama:** Currently, Ollama is configured to run on your host machine (not within the Docker container). Ensure it is accessible from the container via `host.docker.internal`.
+
 **Note on Data Persistence:** The project uses a Docker volume to mount the local directory. This ensures your `relay.db` file is saved on your host machine and is not lost when the containers are stopped.
 
 ### API Endpoints
