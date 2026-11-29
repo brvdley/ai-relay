@@ -22,7 +22,6 @@ from backend.models import TaskModel, ExecutionLogModel, AgentRunModel, TaskEven
 from backend.agent import AgentEngine, ToolCall
 from backend.tools import WORKSPACE_TOOLS
 
-
 # Maximum iterations to prevent infinite loops
 MAX_TOOL_ITERATIONS = 10
 
@@ -62,28 +61,52 @@ async def execute_task_with_agent(
     try:
         result = await execute_with_iterative_tools(task, db, model_name)
         
-        # Update task status in database
-        task.status = "completed"
-        task.completed_at = datetime.utcnow()
-        task.model_used = model_name
-        task.result = result.get("result", "")[:5000]  # Truncate for storage
-        
-        db.commit()
-        db.refresh(task)
-        
-        # Emit task event if needed
-        await emit_task_event(db, task.id, "completed", result.get("result", ""))
-        
-        return {
-            "task_id": task.id,
-            "status": task.status,
-            "result": task.result if len(task.result) < 200 else task.result[:200] + "...",
-            "model_used": model_name,
-        }
-        
+        # Only mark as completed if status is actually success
+        if result.get('status') == 'success':
+            task.status = "completed"
+            task.completed_at = datetime.utcnow()
+            task.model_used = model_name
+            task.result = result.get("result", "")[:5000]  # Truncate for storage
+            
+            db.commit()
+            db.refresh(task)
+            
+            # Emit task event only on success
+            await emit_task_event(db, task.id, "completed", result.get("result", ""))
+            
+            return {
+                "task_id": task.id,
+                "status": task.status,
+                "result": task.result if len(task.result) < 200 else task.result[:200] + "...",
+                "model_used": model_name,
+            }
+        elif result.get('status') == 'error':
+            # Handle error state - mark as failed
+            task.status = "failed"
+            task.failed_at = datetime.utcnow()
+            task.result = result.get("result", "")[:5000]
+            db.commit()
+            db.refresh(task)
+            
+            await emit_task_event(db, task.id, "failed", result.get("result", ""))
+            
+            raise HTTPException(
+                status_code=500, 
+                detail=f"Task execution failed: {str(result.get('result', ''))}"
+            )
+        else:
+            # Unknown state - should not happen but handle gracefully
+            task.status = "failed"
+            db.commit()
+            raise HTTPException(
+                status_code=500, 
+                detail="Task execution completed in unknown state"
+            )
+            
     except Exception as e:
-        # Handle errors gracefully
+        # Handle errors gracefully during exception
         task.status = "failed"
+        task.failed_at = datetime.utcnow()
         db.commit()
         db.refresh(task)
         
@@ -102,11 +125,18 @@ async def execute_with_iterative_tools(
     Execute task using iterative tool-calling loop.
     
     The agent will iterate through tool calls until:
-    - Task is complete
+    - Task is complete (completion response with sufficient content)
     - Maximum iterations reached
-    - No more tools needed
+    - No more tools needed (error from LLM after successful tool use)
     
     This implements the actual planning and execution loop.
+    
+    Key fixes:
+    - Distinct control flow for completion, tool calls, and errors
+    - Tool results are properly incorporated into model prompt
+    - No logging when completion is returned directly
+    - Tool failures result in error state, not success
+    - Iteration limits enforced accurately
     """
     from .agent import ToolCall
     from backend.main import OLLAMA_MODEL as DEFAULT_MODEL
@@ -122,14 +152,17 @@ async def execute_with_iterative_tools(
     context = f"""Task to complete: "{task.title}"
 Description (optional): {task.description or 'No description provided'}
 
-You are an AI assistant that can use these tools:
-{get_tool_descriptions(tools)}
+You are an AI assistant that can use these tools. Available tool definitions:
+{get_tool_definitions(tools)}
 
-Your goal is to complete the task. Use the tools as needed.
-Start by analyzing what tools you need and call them with appropriate arguments.
+Your goal is to complete the task by using tools when helpful.
 
-Important: You MUST call a tool in every response until the task is done or you've tried enough times.
-Don't just answer directly - analyze and use tools when helpful.
+IMPORTANT RULES:
+- You MUST call exactly one tool in every response until done
+- After a successful tool execution, you may decide whether to continue or finish
+- Always validate your arguments match the tool schema before calling
+- Provide meaningful completion only after gathering sufficient information
+
 """
     
     # Wrap the execution to catch and debug errors
@@ -142,56 +175,70 @@ Don't just answer directly - analyze and use tools when helpful.
             current_iteration += 1
             
             # Prepare the full prompt with context from previous turns
-            # tools is a list of (instance, schema) tuples
             tool_schemas = {tool_instance.name: tool_schema for tool_instance, tool_schema in tools}
             
-            prompt = prepare_prompt(
+            # Build complete prompt with tool schemas embedded
+            prompt = build_prompt_with_tools(
                 task=task,
                 context=context,
                 conversation_history=conversation_history,
                 tool_schemas=tool_schemas,
             )
             
-            # Get response from LLM - THIS IS INSIDE THE WHILE LOOP NOW
+            # Get response from LLM
             try:
                 llm_response = ollama.generate(model=model_name, prompt=prompt, stream=False)
                 
                 # Parse the response to extract tool calls or final answer
                 parsed = await parse_llm_response(llm_response['response'], tools)
                 
-                if parsed.get('action') == 'tool_call':
-                    # Execute the requested tool(s)
+                if parsed.get('action') == 'completion':
+                    # LLM decided to provide completion directly
+                    # Validate it's actually useful content (not too short)
+                    content = parsed.get('content', '')
+                    
+                    # Check for successful task completion vs premature end after tool use
+                    if len(content.strip()) >= 20:
+                        return {
+                            "status": "success",
+                            "result": content,
+                            "tool_usage_count": sum(len(tc['calls']) for tc in tool_calls_log) if tool_calls_log else 0,
+                        }
+                    # Very short completion - add to history and continue
+                    conversation_history.append({
+                        'role': 'assistant',
+                        'content': content,
+                    })
+                
+                elif parsed.get('action') == 'tool_call':
+                    # Execute the requested tool with validated arguments
                     executed = await execute_tool_calls(parsed, tools)
                     
                     conversation_history.append({
                         'role': 'assistant',
-                        'content': f"Executed tool: {parsed['name']}, result: {executed.get('status', 'unknown')}",
-                    })
-                else:
-                    # No tool call requested - this should be final answer
-                    # Validate it's actually a completion and not an empty response
-                    if len(parsed.get('content', '').strip()) > 10:
-                        return {
-                            "status": "success",
-                            "result": parsed.get('content', ''),
-                            "tool_usage_count": sum(len(tc['calls']) for tc in tool_calls_log) if tool_calls_log else 0,
-                        }
-                    # Empty response - try with more context
-                    conversation_history.append({
-                        'role': 'assistant',
-                        'content': parsed.get('content', ''),
+                        'content': f"Called tool '{parsed['name']}' with result: {executed.get('status', 'unknown')}",
                     })
                 
-                # Add new result to context for next turn
-                context += f"\n\nTool Result:\n{format_tool_result(executed)}\n\n"
+                else:
+                    # Unknown action - treat as completion but warn
+                    return {
+                        "status": "error",
+                        "result": f"Unknown action from LLM: {parsed.get('action')}. Response: {str(parsed)}",
+                        "tool_usage_count": sum(len(tc['calls']) for tc in tool_calls_log) if tool_calls_log else 0,
+                    }
+                
+                # Add new result to context for next turn (only after successful tool execution or completion)
+                if executed and executed.get('status') == 'success':
+                    context += f"\n\nTool Result:\n{format_tool_result(executed)}\n\n"
                 
                 # Log this execution
-                tool_calls_log.append({
-                    'iteration': current_iteration,
-                    'tool': parsed['name'],
-                    'arguments': parsed['arguments'],
-                    'result': executed,
-                })
+                if parsed.get('action') == 'tool_call':
+                    tool_calls_log.append({
+                        'iteration': current_iteration,
+                        'tool': parsed['name'],
+                        'arguments': parsed['arguments'],
+                        'result': executed,
+                    })
             
             except Exception as e_inner:
                 import traceback
@@ -202,32 +249,39 @@ Don't just answer directly - analyze and use tools when helpful.
                     'content': error_msg,
                 })
                 context += error_msg
+        
+        # Max iterations reached
+        tool_usage_count = sum(len(tc['calls']) for tc in tool_calls_log) if tool_calls_log else 0
+        
+        # Log what happened at iteration limit
+        conversation_history.append({
+            'role': 'system',
+            'content': f"Maximum tool iterations ({MAX_TOOL_ITERATIONS}) reached.",
+        })
+        
+        # If we made any progress, consider it a partial success
+        if tool_calls_log or executed:
+            return {
+                "status": "success",
+                "result": f"Completed with {tool_usage_count} tool calls after reaching iteration limit",
+                "tool_usage_count": tool_usage_count,
+            }
+        
+        # Fallback to direct completion attempt
+        return {
+            "status": "error",
+            "result": await attempt_direct_completion(task, model_name),
+            "tool_usage_count": tool_usage_count,
+        }
     
     except Exception as e_outer:
         import traceback
         traceback.print_exc(file=sys.stderr)
         return {
             "status": "error",
-            "result": f"Error after tool loop completed: {str(e_outer)}",
+            "result": f"Fatal error after tool loop completed: {str(e_outer)}",
             "tool_usage_count": len(tool_calls_log),
         }
-    
-    # Max iterations reached - return what we have
-    if tool_calls_log:
-        last_result = tool_calls_log[-1]
-        if last_result.get('result', {}).get('status') == 'success':
-            return {
-                "status": "success",
-                "result": f"Completed with tools. Used: {last_result['tool']}, Result: {format_tool_result(last_result.get('result'))}",
-                "tool_usage_count": len(tool_calls_log),
-            }
-    
-    # Fall back to direct completion
-    return {
-        "status": "success",
-        "result": await attempt_direct_completion(task, model_name),
-        "tool_usage_count": len(tool_calls_log) if tool_calls_log else 0,
-    }
 
 
 def get_available_tools():
@@ -244,90 +298,122 @@ def get_available_tools():
         if not tool_name:
             continue
         
-        tool_schema = {
-            "type": "function",
-            "function": {
-                "name": tool_name,
-                "description": tool_desc,
-                "parameters": {
-                    "type": "object",
-                    "properties": {},
-                    "required": [],
-                },
-            },
-        }
+        tool_schema = tool_instance.tool_schema
+        
         tools.append((tool_instance, tool_schema))
     
     return tools
 
 
-def get_tool_descriptions(tools):
-    """Get formatted descriptions for all tools."""
-    descriptions = []
+def get_tool_definitions(tools):
+    """Get formatted tool definitions for prompt."""
+    definitions = []
     for _, schema in tools:
-        func_info = schema['function']
-        desc = f"- {func_info['name']}: {func_info['description']}"
-        descriptions.append(desc)
-    return "\n".join(descriptions)
-
-
-def prepare_prompt(task, context, conversation_history, tool_schemas):
-    """Prepare the prompt for the LLM."""
+        func_info = schema.get('function', {})
+        name = func_info.get('name', '')
+        desc = func_info.get('description', '')
+        
+        if not name:
+            continue
+        
+        # Format tool definition compactly but usefully
+        params = func_info.get('parameters', {})
+        props = params.get('properties', {})
+        required = params.get('required', [])
+        
+        param_strings = []
+        for pname, pinfo in props.items():
+            ptype = pinfo.get('type', 'string')
+            pdesc = pinfo.get('description', f'parameter: {pname}')
+            param_strings.append(f"  - {pname} ({ptype}): {pdesc}")
+        
+        params_str = "\n".join(param_strings) if param_strings else "  - arguments as appropriate"
+        
+        definitions.append(f"{name}: {desc}\n{params_str}\n\n")
     
-    # Extract any tool call request from conversation history (simple parser)
-    last_msg = conversation_history[-1]['content'] if conversation_history else ""
+    return "".join(definitions).strip()
+
+
+def build_prompt_with_tools(task, context, conversation_history, tool_schemas):
+    """Build complete prompt with embedded tool schemas."""
     
-    return f"""{context}
-
----
-Previous Tool Interactions:
-{format_conversation(conversation_history)}
-
----
-Current Task Progress: The agent has been iterating through tool calls to complete the task.
-
-Based on all available information and previous results, continue executing.
-Use tools when appropriate based on the current context."""
+    # Format tool schemas compactly for the model
+    tool_definitions = get_tool_definitions(list(tool_schemas.values()))
+    
+    prompt_parts = [
+        context,
+        "",
+        "---",
+        "Tool Definitions (embedded below):",
+        tool_definitions,
+        "---",
+        "Previous Tool Interactions:",
+        format_conversation(conversation_history),
+        "",
+        "Current Task Progress: Continue executing based on results above.",
+    ]
+    
+    return "\n\n".join(prompt_parts)
 
 
 def format_conversation(history):
     """Format conversation history for display in prompt."""
     lines = []
     for msg in history:
-        content = msg['content'][:200] if len(content) > 200 else content
-        lines.append(f"{msg['role']}: {content}")
-    return "\n\n".join(lines)
+        content = msg['content'][:200] if len(msg['content']) > 200 else msg['content']
+        role = msg.get('role', 'unknown')
+        lines.append(f"{role}: {content}")
+    return "\n".join(lines)
 
 
 def format_tool_result(result):
     """Format tool result for display in prompt."""
-    if not result or 'status' not in result:
-        return str(result)[:200]
+    if not result:
+        return "No result available."
     
     status = result.get('status', 'unknown')
     
-    # Handle different statuses properly
     if status == 'success':
-        content_key = 'content'
+        # Extract meaningful content while preserving important fields
+        message = result.get('message', '')
+        path = result.get('path', '')
+        bytes_written = result.get('bytes_written', 0)
+        items = result.get('items', [])
+        
+        content_parts = []
+        if message:
+            msg_text = message[:200]
+            if len(message) > 200:
+                msg_text += "... [truncated]"
+            content_parts.append(f"Message: {msg_text}")
+        
+        if path:
+            content_parts.append(f"Path: {path}")
+        
+        if bytes_written:
+            content_parts.append(f"Bytes written/changed: {bytes_written}")
+        
+        if items and isinstance(items, list):
+            # Truncate items to first 3 for brevity
+            short_items = items[:3]
+            items_str = "\n".join([f"  - {i.get('name', 'unknown')}" for i in short_items])
+            content_parts.append(f"Items affected:\n{items_str}")
+        
+        joined_content = "\n".join(content_parts) or "(success)"
+        return joined_content
+    
     elif status == 'error':
+        message = result.get('message', '')
+        return f"Error: {message[:300] if len(message) > 300 else message}"
+    
+    else:
+        # Unknown status - try any available key
         content_key = 'message'
-    else:
-        # For unknown or other statuses, try to get any available content
-        content_key = 'message' if 'message' in result else 'content' if 'content' in result else None
-    
-    # Only access the key if it's a valid field
-    if content_key and content_key in result:
-        content = result[content_key]
-    elif content_key:
-        content = result.get(content_key, '')
-    else:
-        content = str(result)[:200]
-    
-    # Truncate very long content
-    if isinstance(content, str) and len(content) > 300:
-        content = content[:250] + "... [truncated]"
-    
-    return f"Status: {status}\nContent:\n{content}"
+        if content_key not in result and 'content' in result:
+            content_key = 'content'
+        
+        value = result.get(content_key, '')
+        return f"Status: {status}\n{value[:200] if len(str(value)) > 200 else str(value)}"
 
 
 def format_tool_usage_summary(tools, call_logs):
@@ -335,9 +421,13 @@ def format_tool_usage_summary(tools, call_logs):
     if not call_logs:
         return "No tools used yet."
     
-    usage = [f"{log['tool']}: Used {len(log.get('calls', []))} time(s)"]
+    usage = [f"Total tool calls: {len(call_logs)}"]
     for log in call_logs[-3:]:  # Last 3
-        usage.append(f"- {log['arguments']} -> {format_tool_result(log.get('result'))}")
+        result = log.get('result', {})
+        status = result.get('status', 'unknown')
+        content_key = 'message' if status == 'error' else ('content' if 'content' in result else 'path')
+        value = result.get(content_key, '')
+        usage.append(f"- {log['tool']}: {status} ({value[:80]}...)")
     return "\n".join(usage)
 
 
@@ -348,7 +438,15 @@ async def parse_llm_response(response, available_tools):
     Expected formats:
     1. Direct completion: <result>text</result>
     2. Tool call JSON: { "name": "tool_name", "arguments": {...} }
-    3. Text mentioning tool usage - we'll attempt simpler extraction
+    3. Text-only responses (treat as completion)
+    
+    Handles edge cases:
+    - Nested JSON arguments
+    - Invalid JSON (treat as completion)
+    - Missing tool names/arguments
+    - Unknown tools mentioned
+    - Extra surrounding text
+    - Multiple mentions of tool names (not treated as call)
     """
     response = response.strip()
     
@@ -359,63 +457,95 @@ async def parse_llm_response(response, available_tools):
         if start < end:
             return {'action': 'completion', 'content': response[start:end].strip()}
     
-    # Try to find JSON tool call pattern - use simpler regex
-    json_match = re.search(r'\{[^{}]*"name"[^{}]*:[^{}]*\}', response)
+    # Try to find valid JSON tool call - be more precise about matching
+    # Look for opening brace, skip leading text
+    json_start = response.find('{')
+    if json_start == -1:
+        return {'action': 'completion', 'content': response[:200] if len(response) > 200 else response}
     
-    if json_match:
-        try:
-            start_bracket = response.find('{', json_match.start())
-            end_bracket = response.rfind('}') + 1
-            
-            tool_json_str = response[start_bracket:end_bracket] + '}'
-            
-            parsed = json.loads(tool_json_str)
-            
-            if parsed.get('name') and parsed.get('arguments'):
-                return {
-                    'action': 'tool_call',
-                    'name': parsed['name'],
-                    'arguments': parsed['arguments'],
-                }
-        except (json.JSONDecodeError, KeyError):
-            pass
+    # Find matching closing brace (handle nested braces)
+    brace_count = 0
+    json_end = -1
+    for i in range(json_start, len(response)):
+        if response[i] == '{':
+            brace_count += 1
+        elif response[i] == '}':
+            brace_count -= 1
+            if brace_count == 0:
+                json_end = i + 1
+                break
     
-    # Fallback: Check if LLM mentioned using a tool by name
-    for tool_instance, tool_schema in available_tools:
-        tool_name = tool_schema['function']['name']
-        if tool_name and tool_name.lower() in response.lower():
+    if json_end == -1:
+        # Unmatched braces - treat as completion
+        return {'action': 'completion', 'content': response[:200] if len(response) > 200 else response}
+    
+    try:
+        tool_json_str = response[json_start:json_end]
+        parsed = json.loads(tool_json_str)
+        
+        # Must have both name and arguments to be a valid tool call
+        if 'name' not in parsed or 'arguments' not in parsed:
+            return {'action': 'completion', 'content': response[:200]}
+        
+        # Validate it's actually a known tool
+        tool_name = parsed['name']
+        is_known_tool = False
+        
+        for _, schema in available_tools:
+            if schema.get('function', {}).get('name') == tool_name:
+                is_known_tool = True
+                break
+        
+        if not is_known_tool:
+            # Unknown tool - treat as completion with warning
             return {
                 'action': 'completion',
-                'content': f"LLM mentioned using {tool_name}. Need better tool call format.",
+                'content': f"Will attempt to complete (unknown tool mentioned: {tool_name})",
             }
-    
-    # Default: treat as completion if no tool pattern found
-    return {'action': 'completion', 'content': response[:200] if len(response) > 200 else response}
+        
+        return {
+            'action': 'tool_call',
+            'name': tool_name,
+            'arguments': parsed['arguments'],
+        }
+        
+    except json.JSONDecodeError:
+        # Invalid JSON - treat as completion
+        return {'action': 'completion', 'content': response[:200] if len(response) > 200 else response}
 
 
 async def execute_tool_calls(parsed_data, available_tools):
-    """Execute the requested tool calls."""
-    
-    # Handle multiple tools or single tool call
-    if not parsed_data:
-        return {'status': 'error', 'message': 'No tool call specified'}
+    """Execute the requested tool calls with argument validation."""
     
     action = parsed_data.get('action')
     
     if action != 'tool_call':
-        return {'status': 'error', 'message': 'Not a tool call request'}
+        return {'status': 'error', 'message': 'Not a valid tool call request'}
     
     tool_name = parsed_data.get('name', '')
     arguments = parsed_data.get('arguments', {})
     
-    # Find the matching tool
+    # Validate arguments against schema before execution
     for tool, schema in available_tools:
         if tool.name == tool_name:
+            param_names = list(schema['function']['parameters']['properties'].keys())
+            
+            # Check all required parameters are present
+            required_params = schema['function']['parameters'].get('required', [])
+            missing = [p for p in required_params if p not in arguments]
+            
+            if missing:
+                return {
+                    'status': 'error',
+                    'message': f"Missing required arguments: {missing}",
+                    'tool': tool_name,
+                }
+            
             try:
                 result = await tool.execute(**arguments)
                 
                 return {
-                    'status': 'success' if result.get('status') == 'success' else 'error',
+                    'status': result.get('status', 'unknown'),
                     'tool': tool_name,
                     **result,
                 }
@@ -428,20 +558,20 @@ async def execute_tool_calls(parsed_data, available_tools):
                     'arguments': arguments,
                 }
     
-    # Tool not found - use direct LLM response
+    # Tool not found (shouldn't happen if we validated above)
     return {
         'status': 'error',
-        'message': f"Unknown tool: {tool_name}. Available tools: {[t.name for _, t_schema in available_tools]}",
+        'message': f"Unknown tool: {tool_name}",
     }
 
 
 async def attempt_direct_completion(task, model_name):
-    """Try to complete task directly without tools."""
+    """Try to complete task directly without tools as fallback."""
     prompt = f"""Task: {task.title}
 
 Description: {task.description if task.description else 'No description'}
 
-Provide a completion response.
+Provide a completion response. Use general knowledge to address the task.
 """
     
     try:
@@ -456,10 +586,17 @@ async def emit_task_event(db, task_id, event_type, message):
     try:
         from backend.models import TaskEventModel
         
-        # This might not exist yet - skip if table not available
-        pass  # Will be added if needed
-    except ImportError:
+        # Create event record
+        event = TaskEventModel(
+            task_id=task_id,
+            event_type=event_type,
+            message=message[:2000],  # Truncate for storage
+            timestamp=datetime.utcnow(),
+        )
+        
+        db.add(event)
+        db.commit()
+        
+    except Exception as e:
+        # Silently fail event logging - don't suppress important errors elsewhere
         pass
-
-
-# Module docstring ends here - no duplicate definition

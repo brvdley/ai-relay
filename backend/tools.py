@@ -41,7 +41,7 @@ class WorkspaceTool:
         """Normalize a path to workspace-relative format."""
         normalized = self._validate_workspace_path(path)
         # Return relative to workspace root for logging
-        if normalized.startswith(abs(WORKSPACE_ROOT)):
+        if normalized.startswith(WORKSPACE_ROOT):
             return normalized[len(WORKSPACE_ROOT):].lstrip(os.sep)
         return normalized
     
