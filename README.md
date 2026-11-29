@@ -9,7 +9,6 @@ Relay is a system for managing projects and tasks with AI-powered execution capa
 - Single-agent task execution
 - SQLite database schema design
 - FastAPI backend with core endpoints
-- Local Ollama integration
 - Git checkpointing functionality
 - Database persistence with SQLite
 
@@ -19,27 +18,39 @@ Relay is a system for managing projects and tasks with AI-powered execution capa
 
 - Python 3.8+
 - Ollama installed and running locally
+- Docker and Docker Compose (Optional but recommended)
 - pip installed
 
 ### Installation
 
 1. Clone this repository
 2. Install dependencies:
-```bash
-pip install -r requirements.txt
-```
-
+   ```bash
+   pip install -r requirements.txt
+   ```
 3. Create a `.env` file based on the example:
-```bash
-cp .env.example .env
-```
-
+   ```bash
+   cp .env.example .env
+   ```
 4. Start the backend server:
-```bash
-python backend/main.py
-```
+   ```bash
+   python backend/main.py
+   ```
 
 The API will be available at `http://localhost:8000`
+
+### Containerized Execution (Recommended)
+
+To run the backend and Ollama together in a managed environment, use Docker Compose. This setup handles the networking and environment configuration automatically.
+
+1. Ensure you have Docker and Docker Compose installed.
+2. Start the application:
+   ```bash
+   docker compose up --build
+   ```
+3. The API will be available at `http://localhost:8000`
+
+**Note on Data Persistence:** The project uses a Docker volume to mount the local directory. This ensures your `relay.db` file is saved on your host machine and is not lost when the containers are stopped.
 
 ### API Endpoints
 
