@@ -71,7 +71,8 @@ class AgentEngine:
             'execute_task': self._make_agent_executor(instructions)
         })(name=name, instructions=instructions)
         
-        agent.model_name = model_name or "gemma4:12b-48k"
+        from .main import OLLAMA_MODEL as DEFAULT_MODEL
+        agent.model_name = model_name or os.getenv("OLLAMA_MODEL", DEFAULT_MODEL)
         
         return agent
     
@@ -98,7 +99,7 @@ Use the available tools if necessary. Return your final answer.
                 import ollama
                 
                 response = ollama.generate(
-                    model=tools[0].model_name if hasattr(tools[0], 'model_name') else "gemma4:12b-48k",
+                    model=tools[0].model_name if hasattr(tools[0], 'model_name') else os.getenv("OLLAMA_MODEL", DEFAULT_MODEL),
                     prompt=prompt,
                     stream=False,
                 )

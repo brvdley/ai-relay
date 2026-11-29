@@ -2,9 +2,11 @@
 Agent executor module - refactored task execution with tool support.
 Contains actual iterative tool-calling loop implementation.
 """
+import sys
 import uuid
 import json
 import re
+import traceback  # For error logging
 import ollama  # For Ollama LLM calls
 
 # Import models and related utilities (may be lazy-loaded)
@@ -47,13 +49,15 @@ async def execute_task_with_agent(
     Returns:
         Task execution result with status and response
     """
-    import ollama
+    # Use configured model from environment or default
+    import os
+    from backend.main import OLLAMA_MODEL as DEFAULT_MODEL
     
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     
-    # Use configured model or default
-    model_name = model_name or "gemma4:12b-48k"
+    # Use provided model, env var, or authoritative default
+    model_name = model_name or os.getenv("OLLAMA_MODEL", DEFAULT_MODEL)
     
     try:
         result = await execute_with_iterative_tools(task, db, model_name)
@@ -105,6 +109,11 @@ async def execute_with_iterative_tools(
     This implements the actual planning and execution loop.
     """
     from .agent import ToolCall
+    from backend.main import OLLAMA_MODEL as DEFAULT_MODEL
+    
+    # Validate model name is set (not empty)
+    if not model_name or not model_name.strip():
+        model_name = DEFAULT_MODEL
     
     # Get available tools and their schemas
     tools = get_available_tools()
@@ -142,26 +151,37 @@ Don't just answer directly - analyze and use tools when helpful.
                 conversation_history=conversation_history,
                 tool_schemas=tool_schemas,
             )
-        
-        # Get response from LLM
-        try:
-            llm_response = ollama.generate(model=model_name, prompt=prompt, stream=False)
             
-            # Parse the response to extract tool calls or final answer
-            parsed = await parse_llm_response(llm_response['response'], tools)
-            
-            if parsed.get('action') == 'tool_call':
-                # Execute the requested tool(s)
-                executed = await execute_tool_calls(parsed, tools)
+            # Get response from LLM - THIS IS INSIDE THE WHILE LOOP NOW
+            try:
+                llm_response = ollama.generate(model=model_name, prompt=prompt, stream=False)
                 
-                conversation_history.append({
-                    'role': 'assistant',
-                    'content': f"Executed tool: {parsed['name']}, result: {executed.get('status', 'unknown')}",
-                })
+                # Parse the response to extract tool calls or final answer
+                parsed = await parse_llm_response(llm_response['response'], tools)
                 
-                if executed.get('status') == 'error':
-                    context += f"\n\nERROR in tool execution:\n{executed.get('message', 'Unknown error')}\nTry again with different approach.\n"
+                if parsed.get('action') == 'tool_call':
+                    # Execute the requested tool(s)
+                    executed = await execute_tool_calls(parsed, tools)
                     
+                    conversation_history.append({
+                        'role': 'assistant',
+                        'content': f"Executed tool: {parsed['name']}, result: {executed.get('status', 'unknown')}",
+                    })
+                else:
+                    # No tool call requested - this should be final answer
+                    # Validate it's actually a completion and not an empty response
+                    if len(parsed.get('content', '').strip()) > 10:
+                        return {
+                            "status": "success",
+                            "result": parsed.get('content', ''),
+                            "tool_usage_count": sum(len(tc['calls']) for tc in tool_calls_log) if tool_calls_log else 0,
+                        }
+                    # Empty response - try with more context
+                    conversation_history.append({
+                        'role': 'assistant',
+                        'content': parsed.get('content', ''),
+                    })
+                
                 # Add new result to context for next turn
                 context += f"\n\nTool Result:\n{format_tool_result(executed)}\n\n"
                 
@@ -173,30 +193,15 @@ Don't just answer directly - analyze and use tools when helpful.
                     'result': executed,
                 })
             
-            else:
-                # No tool call requested - this should be final answer
-                # Validate it's actually a completion and not an empty response
-                if len(parsed.get('content', '').strip()) > 10:
-                    return {
-                        "status": "success",
-                        "result": parsed.get('content', ''),
-                        "tool_usage_count": sum(len(tc['calls']) for tc in tool_calls_log) if tool_calls_log else 0,
-                    }
-                # Empty response - try with more context
+            except Exception as e_inner:
+                import traceback
+                traceback.print_exc(file=sys.stderr)
+                error_msg = f"LLM error in iteration {current_iteration}: {str(e_inner)}\n"
                 conversation_history.append({
-                    'role': 'assistant',
-                    'content': parsed.get('content', ''),
+                    'role': 'assistant', 
+                    'content': error_msg,
                 })
-                
-        except Exception as e:
-            import traceback
-            traceback.print_exc(file=sys.stderr)
-            error_msg = f"LLM error: {str(e)}\nTry completing the task without tools or with simpler approach.\n"
-            conversation_history.append({
-                'role': 'assistant', 
-                'content': error_msg,
-            })
-            context += error_msg
+                context += error_msg
     
     except Exception as e_outer:
         import traceback
